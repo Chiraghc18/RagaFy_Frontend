@@ -14,6 +14,7 @@ import {
 } from "../services/audioCache";
 
 import { getDownloadedBlob } from "../services/downloadService";
+import { useData } from "./DataContext";
 
 const GlobalPlayerContext = createContext(null);
 
@@ -31,6 +32,9 @@ const CACHE_START_DELAY_MS = 5000;
 const UPCOMING_COUNT = 6;
 
 export function GlobalPlayerProvider({ children }) {
+  // Song artwork (DataProvider must wrap GlobalPlayerProvider)
+  const { photos } = useData();
+
   // =========================
   // NETWORK VERSION
   // =========================
@@ -72,7 +76,7 @@ export function GlobalPlayerProvider({ children }) {
   const [isPlaying, setIsPlaying] = useState(false);
 
   const [volume, setVolumeState] = useState(() => {
-    const savedVolume = localStorage.getItem("ragafy_global_volume");
+    const savedVolume = localStorage.getItem(STORAGE_KEYS.VOLUME);
     if (savedVolume === null) return 1;
     const parsedVolume = Number(savedVolume);
     return Number.isFinite(parsedVolume)
@@ -178,6 +182,15 @@ export function GlobalPlayerProvider({ children }) {
   const cachedForLoadedSongRef = useRef({ songId: null, available: false });
   const cacheCycleAbortRef = useRef(false);
   const cacheTimerRef = useRef(null);
+
+  // =========================
+  // PLAY ERROR HANDLER
+  // =========================
+
+  // AbortError only means a newer load interrupted play()
+  const handlePlayError = useCallback((err) => {
+    if (err?.name !== "AbortError") setIsPlaying(false);
+  }, []);
 
   // =========================
   // UPDATE HISTORY WHEN SONG CHANGES
@@ -328,6 +341,7 @@ export function GlobalPlayerProvider({ children }) {
   // BUILD SHUFFLE ORDER
   // =========================
 
+  // Not rebuilt on every song change, so "previous" goes to the real previous song
   useEffect(() => {
     if (shuffleMode && currentPlaylist.length > 0) {
       const indices = currentPlaylist.map((_, i) => i);
@@ -338,14 +352,13 @@ export function GlobalPlayerProvider({ children }) {
       }
       setShuffleOrder([currentIndex, ...rest]);
     }
-  }, [shuffleMode, currentPlaylist.length, currentIndex]);
+  }, [shuffleMode, currentPlaylist.length]);
 
   // =========================
   // NEXT INDEX
   // =========================
 
   const getNextIndex = useCallback(() => {
-    if (repeatMode === "one") return currentIndex;
     if (shuffleMode && shuffleOrder.length > 0) {
       const position = shuffleOrder.indexOf(currentIndex);
       if (position === shuffleOrder.length - 1) return shuffleOrder[0];
@@ -353,14 +366,13 @@ export function GlobalPlayerProvider({ children }) {
     }
     if (currentIndex + 1 >= currentPlaylist.length) return 0;
     return currentIndex + 1;
-  }, [currentIndex, currentPlaylist, shuffleMode, shuffleOrder, repeatMode]);
+  }, [currentIndex, currentPlaylist, shuffleMode, shuffleOrder]);
 
   // =========================
   // PREVIOUS INDEX
   // =========================
 
   const getPrevIndex = useCallback(() => {
-    if (repeatMode === "one") return currentIndex;
     if (shuffleMode && shuffleOrder.length > 0) {
       const position = shuffleOrder.indexOf(currentIndex);
       if (position === 0) return shuffleOrder[shuffleOrder.length - 1];
@@ -368,24 +380,44 @@ export function GlobalPlayerProvider({ children }) {
     }
     if (currentIndex - 1 < 0) return currentPlaylist.length - 1;
     return currentIndex - 1;
-  }, [currentIndex, currentPlaylist, shuffleMode, shuffleOrder, repeatMode]);
+  }, [currentIndex, currentPlaylist, shuffleMode, shuffleOrder]);
+
+  // =========================
+  // RESTART / CHANGE SONG
+  // =========================
+
+  const restartCurrent = useCallback(() => {
+    const audio = audioRef.current;
+    if (!audio) return;
+    audio.currentTime = 0;
+    setProgress(0);
+    setIsPlaying(true);
+    audio.play().catch(handlePlayError);
+  }, [handlePlayError]);
+
+  const goToIndex = useCallback(
+    (index) => {
+      if (index === currentIndex) {
+        restartCurrent();
+        return;
+      }
+      setProgress(0);
+      setDuration(0);
+      setIsLoading(true);
+      setCurrentIndex(index);
+      setIsPlaying(true);
+    },
+    [currentIndex, restartCurrent]
+  );
 
   // =========================
   // SONG END
   // =========================
 
   const handleSongEnd = useCallback(() => {
-    const nextIndex = getNextIndex();
-    if (nextIndex === null) {
-      setIsPlaying(false);
-      return;
-    }
-    setProgress(0);
-    setDuration(0);
-    setIsLoading(true);
-    setCurrentIndex(nextIndex);
-    setIsPlaying(true);
-  }, [getNextIndex]);
+    if (repeatMode === "one") restartCurrent();
+    else goToIndex(getNextIndex());
+  }, [repeatMode, restartCurrent, goToIndex, getNextIndex]);
 
   // =========================
   // NEXT SONG
@@ -393,14 +425,8 @@ export function GlobalPlayerProvider({ children }) {
 
   const handleNext = useCallback(() => {
     if (!currentPlaylist?.length) return;
-    const nextIndex = getNextIndex();
-    if (nextIndex === null) return;
-    setProgress(0);
-    setDuration(0);
-    setIsLoading(true);
-    setCurrentIndex(nextIndex);
-    setIsPlaying(true);
-  }, [currentPlaylist, getNextIndex]);
+    goToIndex(getNextIndex());
+  }, [currentPlaylist, goToIndex, getNextIndex]);
 
   // =========================
   // PREVIOUS SONG
@@ -413,14 +439,8 @@ export function GlobalPlayerProvider({ children }) {
       setProgress(0);
       return;
     }
-    const previousIndex = getPrevIndex();
-    if (previousIndex === null) return;
-    setProgress(0);
-    setDuration(0);
-    setIsLoading(true);
-    setCurrentIndex(previousIndex);
-    setIsPlaying(true);
-  }, [currentPlaylist, getPrevIndex]);
+    goToIndex(getPrevIndex());
+  }, [currentPlaylist, goToIndex, getPrevIndex]);
 
   // =========================
   // SEEK
@@ -720,7 +740,7 @@ export function GlobalPlayerProvider({ children }) {
     setVolumeState(newVolume);
     if (audioRef.current) audioRef.current.volume = newVolume;
     try {
-      localStorage.setItem("ragafy_global_volume", String(newVolume));
+      localStorage.setItem(STORAGE_KEYS.VOLUME, String(newVolume));
     } catch {
       // ignore
     }
@@ -787,8 +807,16 @@ export function GlobalPlayerProvider({ children }) {
 
     const onCanPlay = () => {
       if (isPlaying) {
-        audio.play().catch(() => setIsPlaying(false));
+        audio.play().catch(handlePlayError);
       }
+    };
+
+    // Keep React in sync when Android pauses or resumes the audio
+    const onPlay = () => setIsPlaying(true);
+    const onPause = () => {
+      // ignore pauses caused by song end or a source change
+      if (audio.ended || audio.readyState === 0 || !audio.paused) return;
+      setIsPlaying(false);
     };
 
     audio.addEventListener("loadedmetadata", onLoadedMetadata);
@@ -796,6 +824,8 @@ export function GlobalPlayerProvider({ children }) {
     audio.addEventListener("ended", onEnded);
     audio.addEventListener("error", onError);
     audio.addEventListener("canplay", onCanPlay);
+    audio.addEventListener("play", onPlay);
+    audio.addEventListener("pause", onPause);
 
     return () => {
       audio.removeEventListener("loadedmetadata", onLoadedMetadata);
@@ -803,8 +833,10 @@ export function GlobalPlayerProvider({ children }) {
       audio.removeEventListener("ended", onEnded);
       audio.removeEventListener("error", onError);
       audio.removeEventListener("canplay", onCanPlay);
+      audio.removeEventListener("play", onPlay);
+      audio.removeEventListener("pause", onPause);
     };
-  }, [isAudioReady, handleSongEnd, isPlaying]);
+  }, [isAudioReady, handleSongEnd, isPlaying, handlePlayError]);
 
   // =========================
   // PROGRESS INTERVAL
@@ -826,6 +858,22 @@ export function GlobalPlayerProvider({ children }) {
   }, [isPlaying]);
 
   // =========================
+  // CLEAR STUCK LOADING STATE
+  // =========================
+
+  // Same song selected again (or restored by undo) never reloads
+  useEffect(() => {
+    const audio = audioRef.current;
+    if (
+      isLoading &&
+      audio?.readyState >= 1 &&
+      loadedSongIdRef.current === currentSong?._id
+    ) {
+      setIsLoading(false);
+    }
+  }, [isLoading, currentSong?._id]);
+
+  // =========================
   // PLAY / PAUSE EFFECT
   // =========================
 
@@ -835,11 +883,11 @@ export function GlobalPlayerProvider({ children }) {
     }
     const audio = audioRef.current;
     if (isPlaying) {
-      audio.play().catch(() => setIsPlaying(false));
+      audio.play().catch(handlePlayError);
     } else {
       audio.pause();
     }
-  }, [isPlaying, isLoading, isAudioReady, currentSong]);
+  }, [isPlaying, isLoading, isAudioReady, currentSong, handlePlayError]);
 
   // =========================
   // SONG CHANGE
@@ -878,7 +926,7 @@ export function GlobalPlayerProvider({ children }) {
           // ignore
         }
       }
-      if (wasPlaying) audio.play().catch(() => setIsPlaying(false));
+      if (wasPlaying) audio.play().catch(handlePlayError);
     };
 
     const startPlayback = () => {
@@ -1064,26 +1112,75 @@ export function GlobalPlayerProvider({ children }) {
   }, [currentPlaylist, currentIndex, volume]);
 
   // =========================
-  // MEDIA SESSION API
+  // MEDIA SESSION: SONG INFO + ARTWORK
   // =========================
+
+  const artworkSrc = currentSong ? photos?.[currentSong._id] : null;
 
   useEffect(() => {
     if (
-      "mediaSession" in navigator &&
-      currentSong &&
-      typeof window.MediaMetadata === "function"
+      !("mediaSession" in navigator) ||
+      typeof window.MediaMetadata !== "function" ||
+      !currentSong
     ) {
-      navigator.mediaSession.metadata = new window.MediaMetadata({
-        title: currentSong.title,
-        artist: currentSong.artist?.name || "",
-        album: currentSong.album?.name || "",
-      });
-      navigator.mediaSession.setActionHandler("play", () => setIsPlaying(true));
-      navigator.mediaSession.setActionHandler("pause", () => setIsPlaying(false));
-      navigator.mediaSession.setActionHandler("previoustrack", handlePrevious);
-      navigator.mediaSession.setActionHandler("nexttrack", handleNext);
+      return;
     }
-  }, [currentSong, handleNext, handlePrevious]);
+
+    const artist =
+      currentSong.artist?.name ||
+      currentSong.singers?.map((s) => s.name).join(", ") ||
+      currentSong.movie?.name ||
+      "Ragafy Beats";
+
+    navigator.mediaSession.metadata = new window.MediaMetadata({
+      title: currentSong.title,
+      artist,
+      album: currentSong.album?.name || currentSong.movie?.name || "",
+      artwork: artworkSrc
+        ? [
+            {
+              src: new URL(artworkSrc, window.location.origin).href,
+              sizes: "512x512",
+            },
+          ]
+        : [],
+    });
+  }, [currentSong, artworkSrc]);
+
+  // =========================
+  // MEDIA SESSION: BUTTONS
+  // =========================
+
+  useEffect(() => {
+    if (!("mediaSession" in navigator)) return;
+
+    const setAction = (action, handler) => {
+      try {
+        navigator.mediaSession.setActionHandler(action, handler);
+      } catch {
+        // action not supported by this browser
+      }
+    };
+
+    setAction("play", () => {
+      setIsPlaying(true);
+      audioRef.current?.play().catch(handlePlayError);
+    });
+    setAction("pause", () => {
+      audioRef.current?.pause();
+      setIsPlaying(false);
+    });
+    setAction("previoustrack", handlePrevious);
+    setAction("nexttrack", handleNext);
+    setAction("seekto", (details) => seekTo(details.seekTime));
+    setAction("seekbackward", null);
+    setAction("seekforward", null);
+  }, [handlePrevious, handleNext, seekTo, handlePlayError]);
+
+  useEffect(() => {
+    if (!("mediaSession" in navigator)) return;
+    navigator.mediaSession.playbackState = isPlaying ? "playing" : "paused";
+  }, [isPlaying]);
 
   // =========================
   // GLOBAL KEYBOARD SHORTCUTS
@@ -1136,17 +1233,11 @@ export function GlobalPlayerProvider({ children }) {
           }
           break;
         case "Equal":
-          event.preventDefault();
-          increaseVolume();
-          break;
-        case "Minus":
-          event.preventDefault();
-          decreaseVolume();
-          break;
         case "NumpadAdd":
           event.preventDefault();
           increaseVolume();
           break;
+        case "Minus":
         case "NumpadSubtract":
           event.preventDefault();
           decreaseVolume();
