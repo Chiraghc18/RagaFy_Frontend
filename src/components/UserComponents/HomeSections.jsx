@@ -2,7 +2,7 @@ import React, { useMemo, useRef, useState, useEffect, useCallback } from "react"
 import { useData } from "../../context/DataContext";
 import { useGlobalPlayer } from "../../context/GlobalPlayerContext";
 import { useNavigate, Link } from "react-router-dom";
-import "../../assets/style/UserPage/AllSongs.css";
+import "../../assets/style/UserPage/HomeSections.css";
 
 // ─────────────────────────────────────────────────────
 // HOW FAR BACK COUNTS AS "NEW"
