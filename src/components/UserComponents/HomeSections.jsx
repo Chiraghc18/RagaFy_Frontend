@@ -113,6 +113,36 @@ const GENRE_GROUPS = {
 
 const RAIL_SIZE = 29;
 
+// A song must score above this (a language match alone isn't enough)
+const MADE_FOR_YOU_MIN_SCORE = 1;
+
+// ─────────────────────────────────────────────────────
+// AUTO-RESET SETTINGS
+// ─────────────────────────────────────────────────────
+
+const AUTO_RESET_RATIO = 0.8;
+const AUTO_RESET_DELAY_MS = 1 * 24 * 60 * 60 * 1000; // 1 day
+const AUTO_RESET_STORAGE_PREFIX = "autoreset:";
+
+const readArmedAt = (key) => {
+  try {
+    const raw = localStorage.getItem(AUTO_RESET_STORAGE_PREFIX + key);
+    if (!raw) return null;
+    const ts = Number(raw);
+    return Number.isFinite(ts) ? ts : null;
+  } catch {
+    return null;
+  }
+};
+
+const writeArmedAt = (key, ts) => {
+  try { localStorage.setItem(AUTO_RESET_STORAGE_PREFIX + key, String(ts)); } catch {}
+};
+
+const clearArmedAt = (key) => {
+  try { localStorage.removeItem(AUTO_RESET_STORAGE_PREFIX + key); } catch {}
+};
+
 // ─────────────────────────────────────────────────────
 // HELPERS
 // ─────────────────────────────────────────────────────
@@ -126,15 +156,19 @@ function greeting() {
   return "Good night";
 }
 
-// Fisher-Yates shuffle
-function pickRandom(arr, count) {
-  if (!arr || arr.length === 0) return [];
+// Fisher-Yates on a full array (returns a new array)
+function fisherYatesShuffle(arr) {
   const copy = [...arr];
   for (let i = copy.length - 1; i > 0; i--) {
     const j = Math.floor(Math.random() * (i + 1));
     [copy[i], copy[j]] = [copy[j], copy[i]];
   }
-  return copy.slice(0, count);
+  return copy;
+}
+
+function pickRandom(arr, count) {
+  if (!arr || arr.length === 0) return [];
+  return fisherYatesShuffle(arr).slice(0, count);
 }
 
 // Filter out played songs, then randomly pick songs
@@ -150,6 +184,27 @@ function pickUnplayed(pool, count, playedSet) {
     poolSize,
     exhausted: unplayed.length === 0,
   };
+}
+
+// Weighted random pick from a pool (no strict sort).
+// Each song is expanded by its play count (capped), shuffled, then deduped.
+function pickByFrequencyWeight(pool, count, maxWeight = 10) {
+  if (!pool || pool.length === 0) return [];
+  const weighted = [];
+  pool.forEach((song) => {
+    const w = Math.max(1, Math.min(song.playCount || 1, maxWeight));
+    for (let i = 0; i < w; i++) weighted.push(song);
+  });
+  const shuffled = fisherYatesShuffle(weighted);
+  const seen = new Set();
+  const picks = [];
+  for (const song of shuffled) {
+    if (seen.has(song._id)) continue;
+    seen.add(song._id);
+    picks.push(song);
+    if (picks.length >= count) break;
+  }
+  return picks;
 }
 
 // ─────────────────────────────────────────────────────
@@ -183,30 +238,201 @@ function normalizeGenre(value) {
 }
 
 function getSongGenre(song) {
-  if (song.genre?.name) return normalizeGenre(song.genre.name);
-  if (Array.isArray(song.genres)) {
-    return song.genres.map((genre) => genre?.name ? normalizeGenre(genre.name) : "").filter(Boolean);
+  // A song can have a primary genre as well as multiple secondary genres.
+  // Collect both instead of returning early when song.genre.name exists.
+  const values = [];
+
+  if (song?.genre?.name) values.push(song.genre.name);
+  else if (typeof song?.genre === "string") values.push(song.genre);
+
+  if (Array.isArray(song?.genres)) {
+    song.genres.forEach((genre) => {
+      if (genre?.name) values.push(genre.name);
+      else if (typeof genre === "string") values.push(genre);
+    });
   }
-  if (typeof song.genre === "string") return normalizeGenre(song.genre);
-  return "";
+
+  return [...new Set(values.map(normalizeGenre).filter(Boolean))];
 }
 
+// True if any of the song's genres is in the list
 function songMatchesGenres(song, genreList) {
-  const songGenre = getSongGenre(song);
-  const normalizedList = genreList.map(normalizeGenre);
-  if (Array.isArray(songGenre)) {
-    return songGenre.some((genre) => normalizedList.includes(genre));
-  }
-  return normalizedList.includes(songGenre);
+  const songGenres = getSongGenre(song);
+  const normalizedList = new Set(genreList.map(normalizeGenre));
+  return songGenres.some((genre) => normalizedList.has(genre));
 }
 
-function songMatchesExcludedGenres(song, excludeGenres) {
-  const songGenre = getSongGenre(song);
-  const normalizedList = excludeGenres.map(normalizeGenre);
-  if (Array.isArray(songGenre)) {
-    return songGenre.some((genre) => normalizedList.includes(genre));
+// ─────────────────────────────────────────────────────
+// TASTE PROFILE HELPERS (for "Made for You")
+// ─────────────────────────────────────────────────────
+
+function normalizeKey(value) {
+  if (!value) return null;
+  return String(value).toLowerCase().trim();
+}
+
+function getSongGenreKeys(song) {
+  return getSongGenre(song);
+}
+
+function getSongSingerKeys(song) {
+  const keys = new Set();
+  if (song.artist?.name) keys.add(normalizeKey(song.artist.name));
+  if (Array.isArray(song.singers)) {
+    song.singers.forEach((s) => {
+      if (s?.name) keys.add(normalizeKey(s.name));
+    });
   }
-  return normalizedList.includes(songGenre);
+  if (song.singer?.name) keys.add(normalizeKey(song.singer.name));
+  return [...keys].filter(Boolean);
+}
+
+function getSongLanguageKeys(song) {
+  const keys = new Set();
+  if (song.language?.name) keys.add(normalizeKey(song.language.name));
+  if (typeof song.language === "string") keys.add(normalizeKey(song.language));
+  if (Array.isArray(song.languages)) {
+    song.languages.forEach((l) => {
+      if (l?.name) keys.add(normalizeKey(l.name));
+      else if (typeof l === "string") keys.add(normalizeKey(l));
+    });
+  }
+  return [...keys].filter(Boolean);
+}
+
+// Build a taste profile from play counts, with a bonus for recent plays.
+// Assumes recentIds is ordered newest first.
+function buildTasteProfile(songById, playCounts, recentIds) {
+  const profile = {
+    genre: new Map(),
+    singer: new Map(),
+    language: new Map(),
+  };
+
+  const add = (map, key, weight) => {
+    if (!key) return;
+    map.set(key, (map.get(key) || 0) + weight);
+  };
+
+  const listenedIds = new Set([...Object.keys(playCounts), ...recentIds]);
+  const recentPosition = new Map(recentIds.map((id, index) => [id, index]));
+
+  listenedIds.forEach((id) => {
+    const song = songById.get(id);
+    if (!song) return;
+
+    const count = playCounts[id] || 0;
+    const position = recentPosition.has(id) ? recentPosition.get(id) : -1;
+
+    // Skip songs with 0 plays unless they appear in recent history
+    if (count <= 0 && position === -1) return;
+
+    // log stops one song on loop from taking over
+    let weight = count > 0 ? Math.log2(1 + count) : 0;
+    if (position !== -1 && recentIds.length > 0) {
+      weight += 2 * (1 - position / recentIds.length);
+    }
+
+    getSongGenreKeys(song).forEach((g) => add(profile.genre, g, weight));
+    getSongSingerKeys(song).forEach((s) => add(profile.singer, s, weight));
+    getSongLanguageKeys(song).forEach((l) => add(profile.language, l, weight));
+  });
+
+  // Normalize each category to 0..1 safely (avoiding empty maps or 0/0 -> NaN)
+  Object.values(profile).forEach((map) => {
+    if (map.size === 0) return;
+    const max = Math.max(...map.values());
+    if (max > 0) {
+      map.forEach((value, key) => map.set(key, value / max));
+    }
+  });
+
+  return profile;
+}
+
+// Score range: 0..6 (genre 3, singer 2, language 1)
+function scoreSongAgainstProfile(song, profile) {
+  const best = (keys, map) => Math.max(0, ...keys.map((k) => map.get(k) || 0));
+
+  return (
+    3 * best(getSongGenreKeys(song), profile.genre) +
+    2 * best(getSongSingerKeys(song), profile.singer) +
+    1 * best(getSongLanguageKeys(song), profile.language)
+  );
+}
+
+// Weighted sampling without replacement. Higher relevance scores have a
+// better chance of being selected, while lower-ranked relevant songs remain
+// eligible instead of being excluded by a hard top-N cutoff.
+function weightedOrder(entries) {
+  return entries
+    .map((entry) => {
+      const score = Math.max(0.1, Number(entry.score) || 0.1);
+      // Efraimidis-Spirakis weighted random key.
+      const random = Math.max(Number.EPSILON, Math.random());
+      return { ...entry, randomKey: -Math.log(random) / score };
+    })
+    .sort((a, b) => a.randomKey - b.randomKey);
+}
+
+function getPrimaryGenreKey(song) {
+  return getSongGenreKeys(song)[0] || "unknown-genre";
+}
+
+function getPrimarySingerKey(song) {
+  return getSongSingerKeys(song)[0] || "unknown-singer";
+}
+
+// First pass enforces diversity; a second pass fills any remaining slots so
+// small or highly concentrated libraries can still produce a full rail.
+function pickDiverseRecommendations(entries, count, existingSongs = []) {
+  if (!entries?.length || count <= 0) return [];
+
+  const ordered = weightedOrder(entries);
+  const selected = [];
+  const selectedIds = new Set(existingSongs.map((song) => song._id));
+  const singerCounts = new Map();
+  const genreCounts = new Map();
+
+  // Include already-visible recommendations when enforcing diversity while
+  // topping up the rail after a song has been played.
+  existingSongs.forEach((song) => {
+    const singer = getPrimarySingerKey(song);
+    const genre = getPrimaryGenreKey(song);
+    singerCounts.set(singer, (singerCounts.get(singer) || 0) + 1);
+    genreCounts.set(genre, (genreCounts.get(genre) || 0) + 1);
+  });
+  const MAX_PER_SINGER = 3;
+  const MAX_PER_GENRE = 10;
+
+  const add = (entry) => {
+    if (!entry?.song?._id || selectedIds.has(entry.song._id)) return;
+    selected.push(entry.song);
+    selectedIds.add(entry.song._id);
+    const singer = getPrimarySingerKey(entry.song);
+    const genre = getPrimaryGenreKey(entry.song);
+    singerCounts.set(singer, (singerCounts.get(singer) || 0) + 1);
+    genreCounts.set(genre, (genreCounts.get(genre) || 0) + 1);
+  };
+
+  for (const entry of ordered) {
+    if (selected.length >= count) break;
+    const singer = getPrimarySingerKey(entry.song);
+    const genre = getPrimaryGenreKey(entry.song);
+    if ((singerCounts.get(singer) || 0) >= MAX_PER_SINGER) continue;
+    if ((genreCounts.get(genre) || 0) >= MAX_PER_GENRE) continue;
+    add(entry);
+  }
+
+  // Relax diversity caps only when needed to fill the requested number.
+  if (selected.length < count) {
+    for (const entry of ordered) {
+      if (selected.length >= count) break;
+      add(entry);
+    }
+  }
+
+  return selected;
 }
 
 // ─────────────────────────────────────────────────────
@@ -285,10 +511,18 @@ function ExhaustedPlaceholder({ onReset }) {
 
 export default function HomeSections() {
   const { songs = [], photos = {}, playlists = [], filterOptions = {}, queue = [] } = useData();
-  const { recentlyPlayedIds, playedSongIds, resetPlayed, resetPlayedSubset, currentPlaylist, addToPlaylist } = useGlobalPlayer();
+  const {
+    recentlyPlayedIds,
+    playedSongIds,
+    playCounts,
+    resetPlayed,
+    resetPlayedSubset,
+    currentPlaylist,
+    addToPlaylist,
+  } = useGlobalPlayer();
   const navigate = useNavigate();
 
-  // 🔥 Offline Detection State
+  // Offline Detection State
   const [isOnline, setIsOnline] = useState(navigator.onLine);
 
   useEffect(() => {
@@ -305,7 +539,7 @@ export default function HomeSections() {
   // Convert global played history to a Set for efficient lookups.
   const playedIds = useMemo(() => new Set(playedSongIds), [playedSongIds]);
 
-  // Set of song IDs currently in the queue (for the "vanish when queued" button)
+  // Set of song IDs currently in the queue
   const queuedIds = useMemo(() => new Set(currentPlaylist.map((s) => s._id)), [currentPlaylist]);
 
   // Bumping this value generates a new random selection.
@@ -324,20 +558,69 @@ export default function HomeSections() {
   const popBasedPool = useMemo(() => {
     return songs.filter((song) => {
       const matches = songMatchesGenres(song, GENRE_GROUPS.popBased.genres);
-      const excluded = songMatchesExcludedGenres(song, GENRE_GROUPS.popBased.excludeGenres);
+      const excluded = songMatchesGenres(song, GENRE_GROUPS.popBased.excludeGenres);
       return matches && !excluded;
     });
   }, [songs]);
   const devotionalPool = useMemo(() => songs.filter((song) => songMatchesGenres(song, GENRE_GROUPS.devotional.genres)), [songs]);
   const evergreenPool = useMemo(() => songs.filter((song) => songMatchesGenres(song, GENRE_GROUPS.evergreen.genres)), [songs]);
-  const otherPool = useMemo(() => songs.filter((song) => !songMatchesExcludedGenres(song, GENRE_GROUPS.otherGenres.excludeGenres)), [songs]);
-  const jazzPool = useMemo(() => songs.filter((song) => songMatchesGenres(song, ["jazz"])), [songs]);
+  const otherPool = useMemo(() => songs.filter((song) => !songMatchesGenres(song, GENRE_GROUPS.otherGenres.excludeGenres)), [songs]);
+  const jazzPool = useMemo(() => songs.filter((song) => songMatchesGenres(song, GENRE_GROUPS.jazz.genres)), [songs]);
+
+  // ───────────────────────────────────────────────────
+  // MADE FOR YOU POOL (ranked by similarity, best first)
+  // ───────────────────────────────────────────────────
+
+  const madeForYouEntries = useMemo(() => {
+    const counts = playCounts || {};
+    const validPlayIds = Object.keys(counts).filter((id) => counts[id] > 0);
+
+    // No listening history yet: use new releases as a discovery fallback.
+    if (!validPlayIds.length && !recentlyPlayedIds.length) {
+      return newReleasesPool.map((song) => ({ song, score: 1 }));
+    }
+
+    const songById = new Map(songs.map((song) => [song._id, song]));
+    const profile = buildTasteProfile(songById, counts, recentlyPlayedIds);
+
+    const scored = songs
+      .map((song) => ({ song, score: scoreSongAgainstProfile(song, profile) }))
+      .filter((entry) => entry.score > 0)
+      .sort((a, b) => b.score - a.score);
+
+    // Prefer multi-attribute matches, but fall back when metadata/history is sparse.
+    const highConfidence = scored.filter((entry) => entry.score > MADE_FOR_YOU_MIN_SCORE);
+    return highConfidence.length >= RAIL_SIZE ? highConfidence : scored;
+  }, [songs, playCounts, recentlyPlayedIds, newReleasesPool]);
+
+  const madeForYouPool = useMemo(
+    () => madeForYouEntries.map((entry) => entry.song),
+    [madeForYouEntries]
+  );
+
+  // ───────────────────────────────────────────────────
+  // FREQUENTLY PLAYED POOL (bypasses no-repeat rule)
+  // ───────────────────────────────────────────────────
+
+  const frequentlyPlayedPool = useMemo(() => {
+    if (!playCounts || Object.keys(playCounts).length === 0) return [];
+    const songById = new Map(songs.map((s) => [s._id, s]));
+    const entries = [];
+    Object.entries(playCounts).forEach(([id, count]) => {
+      if (!count || count <= 0) return;
+      const song = songById.get(id);
+      if (!song) return;
+      entries.push({ ...song, playCount: count });
+    });
+    return entries;
+  }, [songs, playCounts]);
 
   // ───────────────────────────────────────────────────
   // SCOPED RESET CALLBACKS
   // ───────────────────────────────────────────────────
 
-  const resetMadeForYou = useCallback(() => resetPlayedSubset(newReleasesPool.map((song) => song._id)), [newReleasesPool, resetPlayedSubset]);
+  const resetNewReleases = useCallback(() => resetPlayedSubset(newReleasesPool.map((song) => song._id)), [newReleasesPool, resetPlayedSubset]);
+  const resetMadeForYou = useCallback(() => resetPlayedSubset(madeForYouPool.map((song) => song._id)), [madeForYouPool, resetPlayedSubset]);
   const resetMelody = useCallback(() => resetPlayedSubset(melodyPool.map((song) => song._id)), [melodyPool, resetPlayedSubset]);
   const resetMelodyRomantic = useCallback(() => resetPlayedSubset(melodyRomanticPool.map((song) => song._id)), [melodyRomanticPool, resetPlayedSubset]);
   const resetDance = useCallback(() => resetPlayedSubset(dancePool.map((song) => song._id)), [dancePool, resetPlayedSubset]);
@@ -348,112 +631,111 @@ export default function HomeSections() {
   const resetJazz = useCallback(() => resetPlayedSubset(jazzPool.map((song) => song._id)), [jazzPool, resetPlayedSubset]);
 
   // ───────────────────────────────────────────────────
-  // PER-SECTION AUTO-RESET (80% EXHAUSTION → 1 DAYS)
+  // PER-SECTION AUTO-RESET (80% EXHAUSTION → 1 DAY)
+  // "Made for You" is left out: its pool overlaps other sections,
+  // so auto-resetting it would reset their songs too.
   // ───────────────────────────────────────────────────
-
-  const AUTO_RESET_RATIO = 0.8;
-  const AUTO_RESET_DELAY_MS = (1) * 24 * 60 * 60 * 1000; // 1 days
-  const AUTO_RESET_STORAGE_PREFIX = "autoreset:";
-
-  const readArmedAt = (key) => {
-    try {
-      const raw = localStorage.getItem(AUTO_RESET_STORAGE_PREFIX + key);
-      if (!raw) return null;
-      const ts = Number(raw);
-      return Number.isFinite(ts) ? ts : null;
-    } catch { return null; }
-  };
-
-  const writeArmedAt = (key, ts) => {
-    try { localStorage.setItem(AUTO_RESET_STORAGE_PREFIX + key, String(ts)); } catch {}
-  };
-
-  const clearArmedAt = (key) => {
-    try { localStorage.removeItem(AUTO_RESET_STORAGE_PREFIX + key); } catch {}
-  };
-
-  const poolsRef = useRef({});
-  const playedIdsRef = useRef(playedIds);
-  const resetFnsRef = useRef({});
-
-  useEffect(() => {
-    playedIdsRef.current = playedIds;
-  }, [playedIds]);
-
-  useEffect(() => {
-    poolsRef.current = {
-      "made-for-you": newReleasesPool,
-      "melody": melodyPool,
-      "melody-romantic": melodyRomanticPool,
-      "dance-electronic": dancePool,
-      "pop-based": popBasedPool,
-    };
-    resetFnsRef.current = {
-      "made-for-you": resetMadeForYou,
-      "melody": resetMelody,
-      "melody-romantic": resetMelodyRomantic,
-      "dance-electronic": resetDance,
-      "pop-based": resetPopBased,
-    };
-  }, [
-    newReleasesPool, melodyPool, melodyRomanticPool, dancePool, popBasedPool,
-    resetMadeForYou, resetMelody, resetMelodyRomantic, resetDance, resetPopBased
-  ]);
 
   useEffect(() => {
     if (!songs.length) return;
 
-    const sectionKeys = [
-      "made-for-you", 
-      "melody", 
-      "melody-romantic", 
-      "dance-electronic", 
-      "pop-based"
+    const sections = [
+      { key: "new-releases", pool: newReleasesPool, reset: resetNewReleases },
+      { key: "melody", pool: melodyPool, reset: resetMelody },
+      { key: "melody-romantic", pool: melodyRomanticPool, reset: resetMelodyRomantic },
+      { key: "dance-electronic", pool: dancePool, reset: resetDance },
+      { key: "pop-based", pool: popBasedPool, reset: resetPopBased },
     ];
 
     const now = Date.now();
 
-    for (const key of sectionKeys) {
-      const pool = poolsRef.current[key];
-      const resetFn = resetFnsRef.current[key];
-
-      if (!pool || !resetFn || pool.length === 0) continue;
+    for (const { key, pool, reset } of sections) {
+      if (pool.length === 0) continue;
 
       const playedCount = pool.filter((song) => playedIds.has(song._id)).length;
-      const threshold = Math.ceil(pool.length * AUTO_RESET_RATIO);
-      const aboveThreshold = playedCount >= threshold;
 
-      if (!aboveThreshold) {
+      if (playedCount < Math.ceil(pool.length * AUTO_RESET_RATIO)) {
         clearArmedAt(key);
         continue;
       }
 
       const armedAt = readArmedAt(key);
 
-      if (armedAt !== null) {
-        if (now - armedAt >= AUTO_RESET_DELAY_MS) {
-          const latestPool = poolsRef.current[key];
-          const latestPlayed = playedIdsRef.current;
-          if (latestPool && latestPool.length > 0) {
-            const latestPlayedCount = latestPool.filter((song) => latestPlayed.has(song._id)).length;
-            const latestThreshold = Math.ceil(latestPool.length * AUTO_RESET_RATIO);
-            if (latestPlayedCount >= latestThreshold) {
-              resetFn();
-            }
-          }
-          clearArmedAt(key);
-        }
-        continue;
+      if (armedAt === null) {
+        writeArmedAt(key, now);
+      } else if (now - armedAt >= AUTO_RESET_DELAY_MS) {
+        reset();
+        clearArmedAt(key);
       }
-      writeArmedAt(key, now);
     }
-  }, [songs, playedIds, newReleasesPool, melodyPool, melodyRomanticPool, dancePool, popBasedPool]);
+  }, [
+    songs, playedIds,
+    newReleasesPool, melodyPool, melodyRomanticPool, dancePool, popBasedPool,
+    resetNewReleases, resetMelody, resetMelodyRomantic, resetDance, resetPopBased,
+  ]);
 
   // ───────────────────────────────────────────────────
   // INDEPENDENT SECTION RESULTS
   // ───────────────────────────────────────────────────
 
-  const madeForYouResult = useMemo(() => pickUnplayed(newReleasesPool, RAIL_SIZE, playedIds), [newReleasesPool, playedIds, reloadKey]);
+  const newReleasesResult = useMemo(() => pickUnplayed(newReleasesPool, RAIL_SIZE, playedIds), [newReleasesPool, playedIds, reloadKey]);
+
+  // Keep existing cards stable during playback. When a recommendation is
+  // played, remove it and fill the vacant slot using the latest taste profile.
+  // Manual reload deliberately creates a fresh selection.
+  const [madeForYouSeed, setMadeForYouSeed] = useState([]);
+  const lastMadeForYouKeyRef = useRef(-1);
+
+  useEffect(() => {
+    const poolIds = new Set(madeForYouPool.map((song) => song._id));
+    const unplayedEntries = madeForYouEntries.filter(
+      (entry) => poolIds.has(entry.song._id) && !playedIds.has(entry.song._id)
+    );
+    const unplayedIds = new Set(unplayedEntries.map((entry) => entry.song._id));
+    const currentValidPicks = madeForYouSeed.filter(
+      (song) => poolIds.has(song._id) && unplayedIds.has(song._id)
+    );
+
+    const manualReload = lastMadeForYouKeyRef.current !== reloadKey;
+    const poolBecameAvailable = madeForYouPool.length > 0 && lastMadeForYouKeyRef.current === -1;
+
+    if (manualReload || poolBecameAvailable) {
+      lastMadeForYouKeyRef.current = reloadKey;
+      setMadeForYouSeed(pickDiverseRecommendations(unplayedEntries, RAIL_SIZE));
+      return;
+    }
+
+    // If the current rail is exhausted but other eligible songs remain, start
+    // a fresh selection. Otherwise preserve the cards that are still valid.
+    if (currentValidPicks.length === 0 && unplayedEntries.length > 0) {
+      setMadeForYouSeed(pickDiverseRecommendations(unplayedEntries, RAIL_SIZE));
+      return;
+    }
+
+    const remainingIds = new Set(currentValidPicks.map((song) => song._id));
+    const additions = unplayedEntries.filter((entry) => !remainingIds.has(entry.song._id));
+    const missingCount = Math.max(0, RAIL_SIZE - currentValidPicks.length);
+
+    if (missingCount > 0 && additions.length > 0) {
+      const newPicks = pickDiverseRecommendations(additions, missingCount, currentValidPicks);
+      const nextPicks = [...currentValidPicks, ...newPicks];
+      const currentIds = madeForYouSeed.map((song) => song._id).join("|");
+      const nextIds = nextPicks.map((song) => song._id).join("|");
+      if (currentIds !== nextIds) setMadeForYouSeed(nextPicks);
+    } else if (currentValidPicks.length !== madeForYouSeed.length) {
+      setMadeForYouSeed(currentValidPicks);
+    }
+  }, [madeForYouEntries, madeForYouPool, playedIds, reloadKey, madeForYouSeed]);
+
+  const madeForYouResult = useMemo(() => {
+    const unplayedCount = madeForYouPool.filter((song) => !playedIds.has(song._id)).length;
+    return {
+      picks: madeForYouSeed,
+      poolSize: madeForYouPool.length,
+      exhausted: madeForYouPool.length > 0 && unplayedCount === 0,
+    };
+  }, [madeForYouPool, playedIds, madeForYouSeed]);
+
   const melodyResult = useMemo(() => pickUnplayed(melodyPool, RAIL_SIZE, playedIds), [melodyPool, playedIds, reloadKey]);
   const melodyRomanticResult = useMemo(() => pickUnplayed(melodyRomanticPool, RAIL_SIZE, playedIds), [melodyRomanticPool, playedIds, reloadKey]);
   const danceResult = useMemo(() => pickUnplayed(dancePool, RAIL_SIZE, playedIds), [dancePool, playedIds, reloadKey]);
@@ -462,6 +744,12 @@ export default function HomeSections() {
   const evergreenResult = useMemo(() => pickUnplayed(evergreenPool, RAIL_SIZE, playedIds), [evergreenPool, playedIds, reloadKey]);
   const otherResult = useMemo(() => pickUnplayed(otherPool, RAIL_SIZE, playedIds), [otherPool, playedIds, reloadKey]);
   const jazzResult = useMemo(() => pickUnplayed(jazzPool, RAIL_SIZE, playedIds), [jazzPool, playedIds, reloadKey]);
+
+  // Frequently Played: frequency-weighted shuffle, ignores playedIds on purpose.
+  const frequentlyPlayedPicks = useMemo(
+    () => pickByFrequencyWeight(frequentlyPlayedPool, RAIL_SIZE, 10),
+    [frequentlyPlayedPool, reloadKey]
+  );
 
   // ───────────────────────────────────────────────────
   // RECENTLY PLAYED (unchanged — global history)
@@ -513,9 +801,9 @@ export default function HomeSections() {
   // ───────────────────────────────────────────────────
 
   const renderSongCard = (song, index, songList) => (
-    <div 
-      key={song._id} 
-      className="all-songs__rail-card" 
+    <div
+      key={song._id}
+      className="all-songs__rail-card"
       onClick={() => goToPlayer(songList, index)}
       style={{
         opacity: !isOnline ? 0.45 : 1,
@@ -529,6 +817,9 @@ export default function HomeSections() {
           <img src={photos[song._id]} alt={song.title} />
         ) : (
           <div className="all-songs__image--placeholder">🎵</div>
+        )}
+        {typeof song.playCount === "number" && song.playCount > 0 && (
+          <span className="all-songs__play-count-badge">▶ {song.playCount}</span>
         )}
       </div>
       <div className="all-songs__rail-title">{song.title}</div>
@@ -545,9 +836,9 @@ export default function HomeSections() {
         <div className="all-songs__section-head">
           <h2 className="all-songs__section-title">{titleNode}</h2>
           {!result.exhausted && !allQueued && (
-            <button 
-              className="all-songs__add-section-btn" 
-              onClick={(e) => handleAddSectionToQueue(e, result.picks)} 
+            <button
+              className="all-songs__add-section-btn"
+              onClick={(e) => handleAddSectionToQueue(e, result.picks)}
               title="Add this section to queue"
               style={{ display: !isOnline ? "none" : "flex" }}
             >
@@ -560,6 +851,35 @@ export default function HomeSections() {
         ) : (
           <Rail items={result.picks} renderItem={(song, index) => renderSongCard(song, index, result.picks)} />
         )}
+      </div>
+    );
+  };
+
+  // Frequently Played rail is rendered separately so it can bypass
+  // the no-repeat / exhaustion / auto-reset pipeline.
+  const renderFrequentlyPlayedRail = () => {
+    if (frequentlyPlayedPicks.length === 0) return null;
+    const allQueued = frequentlyPlayedPicks.every((song) => queuedIds.has(song._id));
+    return (
+      <div className="all-songs__rail-section">
+        <div className="all-songs__section-head">
+          <h2 className="all-songs__section-title">
+            <i className="fa-solid fa-fire"></i> Frequently Played
+          </h2>
+          {!allQueued && isOnline && (
+            <button
+              className="all-songs__add-section-btn"
+              onClick={(e) => handleAddSectionToQueue(e, frequentlyPlayedPicks)}
+              title="Add this section to queue"
+            >
+              <i className="fa-solid fa-plus"></i> Add all
+            </button>
+          )}
+        </div>
+        <Rail
+          items={frequentlyPlayedPicks}
+          renderItem={(song, index) => renderSongCard(song, index, frequentlyPlayedPicks)}
+        />
       </div>
     );
   };
@@ -580,7 +900,9 @@ export default function HomeSections() {
         </button>
       </div>
 
-      {renderSection(madeForYouResult, "made-for-you", "Made for you", resetMadeForYou)}
+      {renderSection(newReleasesResult, "new-releases", "New Releases", resetNewReleases)}
+      {renderSection(madeForYouResult, "made-for-you", <><i className="fa-solid fa-wand-magic-sparkles"></i> Made for You</>, resetMadeForYou)}
+      {renderFrequentlyPlayedRail()}
       {renderSection(melodyResult, GENRE_GROUPS.melody.key, <><i className={`fa-solid ${GENRE_GROUPS.melody.icon}`}></i> {GENRE_GROUPS.melody.label}</>, resetMelody)}
       {renderSection(melodyRomanticResult, GENRE_GROUPS.melodyRomantic.key, <><i className={`fa-solid ${GENRE_GROUPS.melodyRomantic.icon}`}></i> {GENRE_GROUPS.melodyRomantic.label}</>, resetMelodyRomantic)}
       {renderSection(danceResult, GENRE_GROUPS.danceElectronic.key, <><i className={`fa-solid ${GENRE_GROUPS.danceElectronic.icon}`}></i> {GENRE_GROUPS.danceElectronic.label}</>, resetDance)}
@@ -588,7 +910,7 @@ export default function HomeSections() {
       {renderSection(devotionalResult, GENRE_GROUPS.devotional.key, <><i className={`fa-solid ${GENRE_GROUPS.devotional.icon}`}></i> {GENRE_GROUPS.devotional.label}</>, resetDevotional)}
       {renderSection(evergreenResult, GENRE_GROUPS.evergreen.key, <><i className={`fa-solid ${GENRE_GROUPS.evergreen.icon}`}></i> {GENRE_GROUPS.evergreen.label}</>, resetEvergreen)}
       {renderSection(otherResult, GENRE_GROUPS.otherGenres.key, <><i className={`fa-solid ${GENRE_GROUPS.otherGenres.icon}`}></i> {GENRE_GROUPS.otherGenres.label}</>, resetOther)}
-      {renderSection(jazzResult, "jazz", "Jazz", resetJazz)}
+      {renderSection(jazzResult, GENRE_GROUPS.jazz.key, "Jazz", resetJazz)}
 
       {recentlyPlayed.length > 0 && (
         <div className="all-songs__rail-section">
@@ -616,9 +938,9 @@ export default function HomeSections() {
           <h2 className="all-songs__section-title">Featured Playlists</h2>
           <div className="all-songs__playlist-container">
             {playlists.map((playlist) => (
-              <Link 
-                key={playlist._id} 
-                to={`/user-playlists/${playlist._id}`} 
+              <Link
+                key={playlist._id}
+                to={`/user-playlists/${playlist._id}`}
                 className="all-songs__playlist-card"
                 style={{ opacity: !isOnline ? 0.45 : 1, pointerEvents: !isOnline ? "none" : "auto" }}
               >
@@ -646,8 +968,8 @@ export default function HomeSections() {
               <h2 className="all-songs__section-title">
                 <i className={`fa-solid ${rail.icon}`}></i> {rail.label}
               </h2>
-              <button 
-                className="all-songs__see-all" 
+              <button
+                className="all-songs__see-all"
                 onClick={() => goToCategory(rail.key)}
                 style={{ display: !isOnline ? "none" : "block" }}
               >
@@ -657,9 +979,9 @@ export default function HomeSections() {
             <Rail
               items={items.slice(0, 12)}
               renderItem={(item) => (
-                <div 
-                  key={item._id} 
-                  className="all-songs__pill-card" 
+                <div
+                  key={item._id}
+                  className="all-songs__pill-card"
                   onClick={() => goToCategory(rail.key, item)}
                   style={{ opacity: !isOnline ? 0.45 : 1, pointerEvents: !isOnline ? "none" : "auto" }}
                 >

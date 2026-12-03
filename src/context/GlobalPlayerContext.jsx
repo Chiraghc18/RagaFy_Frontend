@@ -26,6 +26,7 @@ const STORAGE_KEYS = {
   REPEAT: "ragafy_global_repeat",
   RECENTLY_PLAYED: "ragafy_recently_played",
   PLAYED_SONGS: "ragafy_played_song_ids",
+  PLAY_COUNTS: "ragafy_play_counts",
 };
 
 const CACHE_START_DELAY_MS = 5000;
@@ -123,6 +124,53 @@ export function GlobalPlayerProvider({ children }) {
     }
   });
 
+  // =========================
+  // PLAY COUNTS (frequency history — separate from playedSongIds)
+  // =========================
+
+  const [playCounts, setPlayCounts] = useState(() => {
+    try {
+      const stored = JSON.parse(localStorage.getItem(STORAGE_KEYS.PLAY_COUNTS));
+      return stored && typeof stored === "object" && !Array.isArray(stored)
+        ? stored
+        : {};
+    } catch {
+      return {};
+    }
+  });
+
+  const incrementPlayCount = useCallback((songId) => {
+    if (!songId) return;
+    setPlayCounts((prev) => ({
+      ...prev,
+      [songId]: (prev[songId] || 0) + 1,
+    }));
+  }, []);
+
+  const resetPlayCounts = useCallback(() => {
+    setPlayCounts({});
+    try {
+      localStorage.removeItem(STORAGE_KEYS.PLAY_COUNTS);
+    } catch {
+      // ignore
+    }
+  }, []);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(
+        STORAGE_KEYS.PLAY_COUNTS,
+        JSON.stringify(playCounts)
+      );
+    } catch {
+      // ignore
+    }
+  }, [playCounts]);
+
+  // =========================
+  // PLAYED SONG IDS (no-repeat flag — used by home rails)
+  // =========================
+
   const markPlayed = useCallback((songId) => {
     if (!songId) return;
     setPlayedSongIds((prev) =>
@@ -142,7 +190,10 @@ export function GlobalPlayerProvider({ children }) {
 
   useEffect(() => {
     try {
-      localStorage.setItem(STORAGE_KEYS.PLAYED_SONGS, JSON.stringify(playedSongIds));
+      localStorage.setItem(
+        STORAGE_KEYS.PLAYED_SONGS,
+        JSON.stringify(playedSongIds)
+      );
     } catch {
       // ignore
     }
@@ -204,7 +255,10 @@ export function GlobalPlayerProvider({ children }) {
       const withoutCurrent = prev.filter((id) => id !== songId);
       const next = [songId, ...withoutCurrent].slice(0, 20);
       try {
-        localStorage.setItem(STORAGE_KEYS.RECENTLY_PLAYED, JSON.stringify(next));
+        localStorage.setItem(
+          STORAGE_KEYS.RECENTLY_PLAYED,
+          JSON.stringify(next)
+        );
       } catch {
         // ignore
       }
@@ -212,7 +266,8 @@ export function GlobalPlayerProvider({ children }) {
     });
 
     markPlayed(songId);
-  }, [currentSong?._id, markPlayed]);
+    incrementPlayCount(songId);
+  }, [currentSong?._id, markPlayed, incrementPlayCount]);
 
   // =========================
   // CACHE CYCLE
@@ -1291,9 +1346,12 @@ export function GlobalPlayerProvider({ children }) {
     repeatMode,
     recentlyPlayedIds,
     playedSongIds,
+    playCounts,
     markPlayed,
+    incrementPlayCount,
     resetPlayed,
     resetPlayedSubset,
+    resetPlayCounts,
     playPlaylist,
     playSong,
     addToPlaylist,
